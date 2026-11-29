@@ -4,14 +4,15 @@ Link CLI lets agents get secure payment credentials from a Link wallet for one-t
 
 The CLI can produce one of three credential types:
 
-- A virtual card (PAN) for use with a standard web checkout form. The issued card works anywhere, and is not restricted to Link-enabled sellers or sellers that use Stripe.
+- A card (PAN) for use with a standard web checkout form. Link can return either an agentic token (Visa Intelligent Commerce, Mastercard Agent Pay, American Express ACE) or a single-use virtual card. The returned PAN can be used for all checkouts, including merchants that do not use Link or Stripe.
 - A Link Pay Token (LPT) for use on supported Stripe payment surfaces. Stripe checkout pages use WebMCP to allow agents to complete the checkout.
 - A [Shared Payment Token](https://docs.stripe.com/agentic-commerce/concepts/shared-payment-tokens) (SPT) for use when the seller accepts programmatic payments through [Machine Payment Protocols](https://mpp.dev) (MPP)
 
-For now, this is only available to US and Canadian Link accounts.
+Geographic availability and payment restrictions apply. See [Restrictions](#restrictions).
 
 Documentation:
 
+- [Restrictions](#restrictions)
 - [Installation](#installation)
 - [Quickstart](#quickstart)
 - [Where to use Link Agent Wallet](#where-to-use-link-agent-wallet)
@@ -158,9 +159,10 @@ OAuth app; an absent field does not establish eligibility or ineligibility.
 Finite spend-limit values are cents because this response does not include a
 currency. A null limit or remaining amount means unlimited.
 `agent_wallet_verification_requirement.status` can be
-`not_required`, `ssn_verification`, `credit_file_match_ca`,
+`not_required`, `ssn_verification`, `credit_file_match_ca`, `rfc_verification_mx`,
 `identity_verification`, `doc_upload_ca`, `pending`, `contact_support`, or
-`complete`. Its `action_url` is null when no user action is available.
+`complete`. Its `action_url` is null when no user action is available. When
+present, the action URL is server-owned and should be used unchanged.
 
 ### Retrieve approval policy
 
@@ -787,6 +789,8 @@ link-cli ucp checkout create --business <business> \
   --format json
 ```
 
+Catalog search requires a free-text query. Use `--id` for an exact SKU filter alongside the required query. Supported filters are `--business`, `--id`, `--brand`, `--category`, `--color`, `--size`, and `--condition` (`new`, `used`, or `refurbished`). Sort accepts `relevance`, `price_asc`, or `price_desc`. Price bounds (`--price-min` and `--price-max`, including zero) require `--currency`, a supported lowercase code such as `usd`; amounts use the currency's minor units (cents for USD, yen for JPY).
+
 `--line-item` is repeatable; `quantity` defaults to 1. All buyer fields are optional (`first_name`, `last_name`, `email`, `phone_number`). `--fulfillment` accepts the entire UCP JSON object; `--fullfilment` is an alternate spelling. Omit buyer to use saved Link buyer details during creation. Omitted fulfillment uses a complete saved default shipping address when available; a saved address that is not marked as default is not selected automatically. The seller determines the checkout currency.
 
 Review the returned `messages`, `totals`, and fulfillment choices. Update the checkout as needed.
@@ -1078,3 +1082,15 @@ versions are independent of npm and Go: update `project.version` in
 notes in a PR. Merging to `main` publishes an unpublished version automatically
 after the Python checks pass. See the [Python release guide](packages/sdk-python/README.md#releasing)
 for one-time PyPI setup, verification, and recovery.
+
+
+## Restrictions
+
+Link Agent Wallet is subject to geographic availability constraints. See [docs.link.com](https://docs.link.com) for the current list of supported countries and regions.
+
+For payments, Link restricts buying from certain categories, including regulated products (e.g., prescription drugs, tobacco, weapons, and cryptocurrency). The following merchant category codes (MCCs) are also restricted:
+
+- **5967 — Direct Marketing / Inbound Teleservices:** adult content and services, such as adult website subscriptions and video streaming.
+- **7273 — Dating & Escort Services:** dating and escort-related services, such as online classified ads offering escort services or monthly dating website subscriptions.
+- **7995 — Betting, Including Lottery Tickets, Casino Gaming, Racetracks:** funding games of chance, such as placing wagers or purchasing chips at a gambling establishment.
+- **5993 — Tobacco Stores and Stands:** non-face-to-face tobacco transactions when the merchant is enrolled for e-commerce tobacco sales.

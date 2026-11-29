@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { NextActionType } from '@stripe/link-sdk';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Storage } from '../auth/storage';
 
@@ -2093,14 +2094,34 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         expires_at: '2026-11-05T12:00:00Z',
       };
 
-      it.each(['requires_action', 'failed'])(
-        'projects only the %s action through the authenticated GET',
-        async (status) => {
+      it.each(
+        (
+          [
+            'partner_auth_challenge',
+            'credit_file_match_ca',
+            'rfc_verification_mx',
+            'doc_upload_ca',
+          ] satisfies readonly NextActionType[]
+        ).flatMap((type) =>
+          ['requires_action', 'failed'].map((status) => ({ type, status })),
+        ),
+      )(
+        'projects $type from $status through the authenticated GET',
+        async ({ type, status }) => {
+          const projectedAction = {
+            ...nextAction,
+            type,
+            resolution:
+              type === 'partner_auth_challenge'
+                ? 'auto_resume'
+                : 'create_new_spend_request_after_completion',
+            action_url: `https://app.link.com/finish_setup?verify=${type}&nonce=a%2Bb&callback=%2Fdone#step`,
+          };
           setNextResponse(200, {
             ...BASE_REQUEST,
             status,
             status_details: {
-              [status]: { code: 'verification', next_action: nextAction },
+              [status]: { code: 'verification', next_action: projectedAction },
             },
             shared_payment_token: { id: 'secret-token' },
             card: {
@@ -2121,15 +2142,18 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
           );
           expect(result.exitCode).toBe(0);
           expect(parseJson(result.stdout)).toEqual([
-            { next_action: nextAction },
+            { next_action: projectedAction },
           ]);
+          expect(result.stdout).not.toContain('secret-token');
+          expect(result.stdout).not.toContain('card_secret');
+          expect(result.stdout).not.toContain('4000009990001984');
           expect(requests).toHaveLength(1);
           expect(lastRequest.method).toBe('GET');
           expect(lastRequest.url).toBe(`/spend_requests/${BASE_REQUEST.id}`);
           expect(lastRequest.headers.authorization).toBe(
             `Bearer ${PROD_AUTH_TOKENS.access_token}`,
           );
-          expect(result.stderr).not.toContain(nextAction.action_url);
+          expect(result.stderr).not.toContain(projectedAction.action_url);
         },
       );
 
@@ -4254,6 +4278,11 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         status: 'doc_upload_ca',
         action_url: 'https://example.com/verify/document',
       },
+      {
+        status: 'rfc_verification_mx',
+        action_url:
+          'https://app.link.com/finish_setup?verify=rfc_verification_mx&intended_email=test%40example.com&nonce=a%2Bb#rfc',
+      },
       { status: 'pending', action_url: null },
     ])('passes through $status in user-info JSON', async (stepUp) => {
       setResponseForUrl('/userinfo', 200, {
@@ -4270,6 +4299,10 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
       expect(result.exitCode).toBe(0);
       const output = parseJson(result.stdout) as Record<string, unknown>;
       expect(output.agent_wallet_verification_requirement).toEqual(stepUp);
+      expect(output).not.toHaveProperty('agent_wallet_step_up');
+      expect(result.stderr).not.toContain(
+        stepUp.action_url ?? 'rfc_verification_mx',
+      );
       const userInfoRequest = requests.find((r) => r.url === '/userinfo');
       expect(userInfoRequest?.headers.authorization).toBe(
         `Bearer ${ENV_TOKEN}`,
@@ -5072,6 +5105,18 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
           'sneakers',
           '--brand',
           'Acme',
+          '--condition',
+          'new',
+          '--condition',
+          'used',
+          '--sort',
+          'price_desc',
+          '--price-min',
+          '0',
+          '--currency',
+          'usd',
+          '--include-facets',
+          '--test',
           '--limit',
           '5',
           '--json',
@@ -5080,8 +5125,20 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         expect(result.exitCode).toBe(0);
         expect(lastRequest.method).toBe('GET');
         expect(lastRequest.url).toContain('/ucp/catalog/search');
-        expect(lastRequest.url).toContain('query=sneakers');
+        const parsed = new URL(lastRequest.url, 'http://localhost');
+        expect(parsed.searchParams.get('query')).toBe('sneakers');
         expect(lastRequest.url).toContain('brand%5B%5D=Acme');
+        expect(parsed.searchParams.getAll('condition[]')).toEqual([
+          'new',
+          'used',
+        ]);
+        expect(parsed.searchParams.get('sort')).toBe('price_desc');
+        expect(parsed.searchParams.get('price_min')).toBe('0');
+        expect(parsed.searchParams.get('currency')).toBe('usd');
+        expect(parsed.searchParams.get('include_facets')).toBe('true');
+        expect(parsed.searchParams.get('test')).toBe('true');
+        expect(parsed.searchParams.get('offset')).toBe('0');
+        expect(parsed.searchParams.get('limit')).toBe('5');
         expect(lastRequest.headers.authorization).toBe(
           'Bearer prod_test_access_token',
         );
@@ -5089,6 +5146,22 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         const output = parseJson(result.stdout) as Record<string, unknown>;
         const data = output.data as Record<string, unknown>[];
         expect(data[0].sku_id).toBe('sku_1');
+
+        storage.clearAll();
+        const denied = await runProdCliWithEnv(
+          { LINK_ACCESS_TOKEN: '' },
+          'ucp',
+          'catalog',
+          'search',
+          '--query',
+          'sneakers',
+          '--json',
+        );
+        expect(denied.exitCode).toBe(1);
+        expect(parseJson(denied.stdout)).toMatchObject({
+          code: 'NOT_AUTHENTICATED',
+        });
+        expect(requests).toHaveLength(1);
       });
 
       it('maps --business to the business search parameter', async () => {
@@ -5135,15 +5208,24 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         expect(lastRequest.url).toContain('sku=sku_1');
       });
 
-      it('rejects the removed --sku search option', async () => {
+      it.each([
+        ['--sku', 'sku_1'],
+        ['--material', 'cotton'],
+        ['--gender', 'unisex'],
+        ['--availability', 'in_stock'],
+        ['--group-by', 'merchant'],
+        ['--sort', 'rating_desc'],
+        ['--sort', 'unknown'],
+        ['--condition', 'unknown'],
+      ])('rejects unsupported %s without a request', async (option, value) => {
         const result = await runProdCli(
           'ucp',
           'catalog',
           'search',
           '--query',
           'sneakers',
-          '--sku',
-          'sku_1',
+          option,
+          value,
           '--json',
         );
 
@@ -5183,13 +5265,31 @@ describe('production mode', { timeout: CLI_TIMEOUT_MS + 5_000 }, () => {
         expect(output.code).toBe('VALIDATION_ERROR');
       });
 
-      it('errors when no query is provided', async () => {
-        const result = await runProdCli('ucp', 'catalog', 'search', '--json');
+      it('rejects missing queries and prices without currency', async () => {
+        const missing = await runProdCli('ucp', 'catalog', 'search', '--json');
+        expect(missing.exitCode).toBe(1);
+        expect(parseJson(missing.stdout)).toMatchObject({
+          code: 'VALIDATION_ERROR',
+        });
 
-        expect(result.exitCode).toBe(1);
+        for (const option of ['--price-min', '--price-max']) {
+          const result = await runProdCli(
+            'ucp',
+            'catalog',
+            'search',
+            '--query',
+            'shoes',
+            option,
+            '0',
+            '--json',
+          );
+          expect(result.exitCode).toBe(1);
+          expect(parseJson(result.stdout)).toMatchObject({
+            code: 'INVALID_INPUT',
+            message: '--currency is required with --price-min or --price-max',
+          });
+        }
         expect(requests).toHaveLength(0);
-        const output = parseJson(result.stdout) as Record<string, unknown>;
-        expect(output.code).toBe('VALIDATION_ERROR');
       });
     });
 
